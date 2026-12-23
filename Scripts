@@ -1,0 +1,256 @@
+import ndspy.rom, ndspy.narc, glob, struct
+src=glob.glob('rom/*.nds')[0]
+raw=open(src,'rb').read(); r=ndspy.rom.NintendoDSRom(raw)
+td=ndspy.narc.NARC(r.getFileByName('a/0/9/2')).files
+blob=r.getFileByName('a/0/9/3'); tp=ndspy.narc.NARC(blob).files
+base=raw.find(blob); assert base>0 and raw.find(blob,base+1)<0
+out=bytearray(raw); pos=0; n_changed=0
+for d,p in zip(td,tp):
+    start=blob.index(p,pos) if p else pos
+    pos=start+len(p)
+    if len(d)<20: continue
+    size=8+(2 if d[0]&2 else 0)+(8 if d[0]&1 else 0)
+    for i in range(d[3]):
+        o=base+start+i*size
+        if out[o]!=255: out[o]=255; n_changed+=1
+open('mod.nds','wb').write(out)
+chk=ndspy.narc.NARC(ndspy.rom.NintendoDSRom(bytes(out)).getFileByName('a/0/9/3')).files
+assert all(p[i*(len(p)//d[3])]==255 for d,p in zip(td,chk) if len(d)==20 and d[3] for i in range(d[3]))
+print(n_changed, sum(a!=b for a,b in zip(raw,out)))
+
+import ndspy.rom, ndspy.codeCompression as cc, glob, struct, capstone
+orig=open(glob.glob('rom/*.nds')[0],'rb').read()
+out=bytearray(open('mod.nds','rb').read())
+r=ndspy.rom.NintendoDSRom(orig); base=r.arm9RamAddress
+off,size=struct.unpack_from('<I',orig,0x20)[0],struct.unpack_from('<I',orig,0x2c)[0]
+old=orig[off:off+size]; post=orig[off+size:off+size+12]
+a=bytearray(cc.decompress(old))
+p=0x2017768-base
+print('antes',a[p:p+8].hex())
+a[p:p+8]=struct.pack('<4H',0x2000,0x43c0,0x9009,0xe03c)
+md=capstone.Cs(capstone.CS_ARCH_ARM,capstone.CS_MODE_THUMB)
+for i in md.disasm(bytes(a[p:p+8]),0x2017768): print(hex(i.address),i.mnemonic,i.op_str)
+exec(open('ins.py').read())
+new=bytearray(cc.compress(bytes(a),True))
+ptr=struct.pack('<I',base+size)
+hits=[i for i in range(0,0x4000,4) if old[i:i+4]==ptr]
+print('tam',size,len(new),'post',post.hex(),'ptr',[hex(h) for h in hits])
+assert len(hits)==1 and len(new)<=size
+new[hits[0]:hits[0]+4]=struct.pack('<I',base+len(new))
+assert cc.decompress(bytes(new))[0x4000:]==bytes(a)[0x4000:]
+assert new[:0x4000][:hits[0]]==old[:hits[0]]
+has=post[:4]==bytes.fromhex('2106c0de')
+block=bytes(new)+(post if has else b'')
+region=size+(12 if has else 0)
+out[off:off+region]=block+b'\xff'*(region-len(block))
+struct.pack_into('<I',out,0x2c,len(new))
+def crc16(b):
+    c=0xffff
+    for x in b:
+        c^=x
+        for _ in range(8): c=(c>>1)^0xA001 if c&1 else c>>1
+    return c
+assert crc16(orig[:0x15e])==struct.unpack_from('<H',orig,0x15e)[0]
+struct.pack_into('<H',out,0x15e,crc16(out[:0x15e]))
+open('mod3.nds','wb').write(out)
+
+exec(open('comum.py').read().split('for n,')[0])
+rom=bytearray(open('mod3.nds','rb').read())
+b,d=mods['ov91']; d=bytearray(d)
+L=list(md.disasm(bytes(d[0x21bdf00-b:0x21be2a0-b]),0x21bdf00))
+n=0
+for x,y in zip(L,L[1:]):
+    if x.mnemonic=='cmp' and x.op_str.endswith('#0xff') and y.mnemonic=='bge':
+        d[x.address-b]=0; n+=1; print(hex(x.address),x.op_str)
+q=0x21be95a-b; assert d[q:q+2]==bytes.fromhex('ff28'); d[q]=0
+assert n==6
+new=cc.compress(bytes(d),False)
+fid=91; o=r.loadArm9Overlays()[91]; fid=o.fileID
+fat=struct.unpack_from('<I',rom,0x48)[0]; s,e=struct.unpack_from('<II',rom,fat+8*fid)
+ovt=struct.unpack_from('<I',rom,0x50)[0]+91*32
+assert struct.unpack_from('<I',rom,ovt)[0]==91
+w=struct.unpack_from('<I',rom,ovt+28)[0]
+print(len(new),e-s,hex(w))
+assert len(new)<=e-s and (w&0xffffff)==e-s and cc.decompress(new)==bytes(d)
+rom[s:e]=new+b'\xff'*(e-s-len(new))
+struct.pack_into('<I',rom,fat+8*fid+4,s+len(new))
+struct.pack_into('<I',rom,ovt+28,(w&0xff000000)|len(new))
+chk=ndspy.rom.NintendoDSRom(bytes(rom)).loadArm9Overlays([91])[91].data
+assert chk==bytes(d)
+open('mod4.nds','wb').write(rom)
+
+exec(open('comum.py').read().split('for n,')[0])
+from keystone import Ks,KS_ARCH_ARM,KS_MODE_THUMB
+from unicorn import *; from unicorn.arm_const import *
+asm='''
+ movs r4,#0
+loop: ldr r0,[sp,#0x1c]
+ cmp r4,r0
+ bhs done
+ ldr r0,[sp,#4]
+ lsls r1,r4,#24
+ lsrs r1,r1,#24
+ bl #0x21b9c00
+ adds r6,r0,#0
+ bl #0x21d5b68
+ cmp r0,#0
+ bne next
+ adds r0,r6,#0
+ bl #0x21d5440
+ str r0,[sp,#0xc]
+ ldr r0,[sp,#0x20]
+ lsrs r0,r0,#1
+ bne half
+ movs r0,#1
+half: str r0,[sp,#0x18]
+ movs r7,#0
+ ldr r0,[sp,#8]
+ bl #0x21d6e04
+ str r0,[sp,#0x10]
+part: ldr r0,[sp,#0x10]
+ cmp r7,r0
+ bge store
+ ldr r0,[sp,#8]
+ lsls r1,r7,#24
+ lsrs r1,r1,#24
+ bl #0x21d6e0c
+ ldr r1,[sp,#0xc]
+ cmp r1,r0
+ bne skip
+ ldr r0,[sp,#0x20]
+ str r0,[sp,#0x18]
+skip: adds r7,#1
+ b part
+store: movs r0,#12
+ muls r0,r4,r0
+ ldr r1,[sp,#0x18]
+ str r1,[r5,r0]
+next: adds r4,#1
+ b loop
+done: b #0x21cb464
+'''
+S,E=0x21cb328,0x21cb464
+code=bytes(Ks(KS_ARCH_ARM,KS_MODE_THUMB).asm(asm,S)[0])
+b,d=mods['ov93']; d=bytearray(d)
+assert len(code)<=E-S and d[S-b:S-b+4]==bytes.fromhex('07980028')
+d[S-b:E-b]=code+bytes(E-S-len(code))
+# teste: 4 membros; 2 desmaiado; participantes 0 e 3; XP 101
+u=Uc(UC_ARCH_ARM,UC_MODE_THUMB); u.mem_map(0x2000000,0x400000); u.mem_write(b,bytes(d))
+SP,R5=0x2300000,0x2310000
+u.mem_write(SP+0x1c,struct.pack('<2I',4,101)); u.mem_write(SP+4,struct.pack('<2I',1,2))
+def hook(u,ad,sz,_):
+    r0=u.reg_read(UC_ARM_REG_R0); r1=u.reg_read(UC_ARM_REG_R1)
+    f={0x21b9c00:lambda:100+r1,0x21d5b68:lambda:int(r0==102),0x21d5440:lambda:r0-100,0x21d6e04:lambda:2,0x21d6e0c:lambda:[0,3][r1]}
+    if ad in f:
+        u.reg_write(UC_ARM_REG_R0,f[ad]())
+        for x in (UC_ARM_REG_R1,UC_ARM_REG_R2,UC_ARM_REG_R3): u.reg_write(x,0xdead)
+        u.reg_write(UC_ARM_REG_PC,u.reg_read(UC_ARM_REG_LR))
+u.hook_add(UC_HOOK_CODE,hook)
+u.reg_write(UC_ARM_REG_SP,SP); u.reg_write(UC_ARM_REG_R5,R5)
+u.emu_start(S|1,E,count=2000)
+res=[struct.unpack('<I',u.mem_read(R5+12*i,4))[0] for i in range(6)]
+print(len(code),res); assert res==[101,50,0,101,0,0]
+
+C,H=0x21cb390,0x21cbace
+assert S+len(code)<=C
+cave=bytes(Ks(KS_ARCH_ARM,KS_MODE_THUMB).asm("push {r4,lr}\n movs r0,#6\n str r0,[r5,#0x14]\n adds r0,r5,#0\n ldr r1,[sp,#0x20]\n bl #0x21c5308\n pop {r4,pc}",C)[0])
+assert d[H-b:H-b+4]==bytes.fromhex('06206861'), d[H-b:H-b+4].hex()
+d[C-b:C-b+len(cave)]=cave
+d[H-b:H-b+4]=bytes(Ks(KS_ARCH_ARM,KS_MODE_THUMB).asm("bl #0x21cb390",H)[0])
+v=Uc(UC_ARCH_ARM,UC_MODE_THUMB); v.mem_map(0x2000000,0x400000); v.mem_write(b,bytes(d))
+got=[]
+def h2(u,ad,sz,_):
+    if ad==0x21c5308:
+        got.append((u.reg_read(UC_ARM_REG_R0),u.reg_read(UC_ARM_REG_R1),u.reg_read(UC_ARM_REG_SP)%8))
+        u.reg_write(UC_ARM_REG_PC,u.reg_read(UC_ARM_REG_LR))
+v.hook_add(UC_HOOK_CODE,h2)
+v.mem_write(0x2300018,struct.pack('<I',0x1234))
+v.reg_write(UC_ARM_REG_SP,0x2300000); v.reg_write(UC_ARM_REG_R5,0x2310000)
+v.emu_start(H|1,H+4,count=50)
+assert got==[(0x2310000,0x1234,0)] and v.reg_read(UC_ARM_REG_SP)==0x2300000 and v.mem_read(0x2310014,1)[0]==6
+print('captura ok')
+rom=bytearray(open('mod4.nds','rb').read())
+o=r.loadArm9Overlays()[93]; assert o.compressed
+new=cc.compress(bytes(d),False); fid=o.fileID
+fat=struct.unpack_from('<I',rom,0x48)[0]; s,e=struct.unpack_from('<II',rom,fat+8*fid)
+ovt=struct.unpack_from('<I',rom,0x50)[0]+93*32; w=struct.unpack_from('<I',rom,ovt+28)[0]
+print(len(new),e-s); assert len(new)<=e-s and w&0xffffff==e-s
+rom[s:e]=new+b'\xff'*(e-s-len(new))
+struct.pack_into('<I',rom,fat+8*fid+4,s+len(new)); struct.pack_into('<I',rom,ovt+28,(w&0xff000000)|len(new))
+assert ndspy.rom.NintendoDSRom(bytes(rom)).loadArm9Overlays([93])[93].data==bytes(d)
+open('mod6.nds','wb').write(rom)
+
+# uso: coloque a ROM original em rom/ e rode: python build.py
+import glob, subprocess, sys, shutil, ndspy.rom, ndspy.codeCompression as cc
+src=glob.glob('rom/*.nds')[0]
+open('arm9.dec','wb').write(cc.decompress(ndspy.rom.NintendoDSRom.fromFile(src).arm9))
+for s in ('1_ivs_treinadores.py','2_arm9_iv_nature.py','3_itens_ev.py','4_xpall_captura.py'):
+    subprocess.run([sys.executable,s],check=True)
+if shutil.which('xdelta3'):
+    subprocess.run(['xdelta3','-e','-f','-9','-s',src,'mod6.nds','patch.xdelta'],check=True)
+print('pronto: mod6.nds')
+
+import ndspy.rom, ndspy.codeCompression as cc, glob, struct, capstone
+r=ndspy.rom.NintendoDSRom.fromFile(glob.glob('rom/*.nds')[0])
+mods={'arm9':(0x2004000,open('arm9.dec','rb').read())}
+for k,o in r.loadArm9Overlays().items(): mods['ov%d'%k]=(o.ramAddress,o.data)
+md=capstone.Cs(capstone.CS_ARCH_ARM,capstone.CS_MODE_THUMB); md.skipdata=True
+for n,(b,d) in mods.items():
+    L=list(md.disasm(d,b))
+    for i,x in enumerate(L):
+        if x.mnemonic=='cmp' and x.op_str.endswith('#0x64'):
+            w=L[max(0,i-60):i+40]
+            lit=any(y.mnemonic=='ldr' and '[pc' in y.op_str and '#' in y.op_str and d[(((y.address+4)&~3)+int(y.op_str.split('#')[1].rstrip(']'),16))-b:][:4]==struct.pack('<I',510) for y in w)
+            if lit: print(n,hex(x.address),x.op_str)
+
+for x in (0x20195e0,0x201960e,0x201963c,0x201966a,0x2019698,0x20196c6):
+    q=x-base; assert a[q:q+2]==bytes.fromhex('ff2c'),hex(x); a[q:q+2]=bytes.fromhex('0024')
+q=0x201983a-base; assert a[q:q+6]==bytes.fromhex('02b06c76f8bd')
+def bl(src,dst):
+    o=(dst-(src+4))>>1
+    return struct.pack('<2H',0xF000|((o>>11)&0x7ff),0xF800|(o&0x7ff))
+c=0x2017770
+a[c-base:c-base+18]=struct.pack('<9H',0x2c05,0xd301,0x3c05,0xe7fb,0x0060,0x1824,0x0064,0x766c,0x4770)
+a[q:q+6]=bl(0x201983a,c)+struct.pack('<H',0xe0fc)
+M=capstone.Cs(capstone.CS_ARCH_ARM,capstone.CS_MODE_THUMB)
+for s0,n in ((c,18),(0x201983a,6)):
+    for i in M.disasm(bytes(a[s0-base:s0-base+n]),s0): print(hex(i.address),i.mnemonic,i.op_str)
+a[0x2017782-base:0x20177ea-base]=bytes(0x20177ea-0x2017782)
+
+Requisitos: Python 3; pip install ndspy capstone keystone-engine unicorn; xdelta3 (opcional, gera o patch).
+Coloque a ROM original (USA/Europe, IRBO) em rom/ e rode: python build.py
+ler_savestate.py <arquivo.ml1>: mostra IVs, EVs e natures.
+
+import struct,glob,itertools
+d=open(__import__('sys').argv[1],'rb').read()
+print(len(d),d[:4])
+def crypt(b,seed):
+    o=[]
+    for w in struct.unpack('<%dH'%(len(b)//2),b):
+        seed=(seed*0x41C64E6D+0x6073)&0xffffffff
+        o.append(w^(seed>>16))
+    return struct.pack('<%dH'%len(o),*o)
+perm=list(itertools.permutations(range(4)))
+seen=set()
+for al in range(4):
+  for o in range(al,len(d)-220,4):
+    flags=d[o+4:o+6]
+    if flags[1] or flags[0]>3: continue
+    pid,fl,ck=struct.unpack_from('<IHH',d,o)
+    if not pid or not ck: continue
+    enc=d[o+8:o+136]
+    first=struct.unpack_from('<H',enc)[0]
+    dec = enc if flags[0]&2 else crypt(enc,ck)
+    if sum(struct.unpack('<64H',dec))&0xffff!=ck: continue
+    order=perm[((pid>>13)&31)%24]
+    A=dec[order.index(0)*32:][:32]; B=dec[order.index(1)*32:][:32]
+    sp=struct.unpack_from('<H',A)[0]
+    if not 0<sp<650: continue
+    iv=struct.unpack_from('<I',B,16)[0]
+    ivs=[(iv>>5*i)&31 for i in range(6)]
+    p=d[o+136:o+220]
+    if not flags[0]&1: p=crypt(p,pid)
+    key=(sp,pid,tuple(ivs),p[4],struct.unpack_from('<7H',p,6))
+    if key in seen: continue
+    seen.add(key)
+    print(hex(o),sp,pid,'IV HP/Atk/Def/Spe/SpA/SpD',ivs,'nature',B[25],'ev',list(A[16:22]),'lv',p[4],'stats',struct.unpack_from('<7H',p,6))
